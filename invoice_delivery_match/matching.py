@@ -200,7 +200,13 @@ def _date_clause(alias: str, range_from, range_to, values: list) -> str:
 
 
 def _linked_pairs(*, company: str, customer: str | None, range_from, range_to):
-	"""Distinct SI–DN pairs via Sales Invoice Item.delivery_note or DN Item.against_sales_invoice."""
+	"""Distinct SI–DN pairs.
+
+	Direct links (Sales Invoice Item.delivery_note, Delivery Note Item.against_sales_invoice)
+	win. A Sales Order is only a fallback for invoice lines that have no delivery note:
+	pair them with delivery notes on that order. Period status is always SI vs DN
+	posting month — the order date is never compared.
+	"""
 	customer_si = ""
 	customer_dn = ""
 	if customer:
@@ -268,6 +274,49 @@ def _linked_pairs(*, company: str, customer: str | None, range_from, range_to):
 			{date_filter}
 	"""
 
+	# Lines that already point at a delivery note are covered by from_si / from_dn.
+	# Do not also pair them through the order, or an order in another month would
+	# look like a mismatch while the linked DN is in the invoice's period.
+	from_so = f"""
+		SELECT DISTINCT
+			si.name AS sales_invoice,
+			si.posting_date AS si_posting_date,
+			si.customer AS customer,
+			si.customer_name AS customer_name,
+			si.company AS company,
+			si.grand_total AS grand_total,
+			si.currency AS currency,
+			dn.name AS delivery_note,
+			dn.posting_date AS dn_posting_date
+		FROM `tabSales Invoice` si
+		INNER JOIN `tabSales Invoice Item` sii ON sii.parent = si.name
+		INNER JOIN `tabDelivery Note Item` dni
+			ON dni.against_sales_order = sii.sales_order
+			AND IFNULL(dni.against_sales_order, '') != ''
+			AND IFNULL(dni.against_sales_invoice, '') = ''
+		INNER JOIN `tabDelivery Note` dn
+			ON dn.name = dni.parent
+			AND dn.docstatus = 1
+			AND dn.is_return = 0
+			AND dn.company = si.company
+		WHERE si.docstatus = 1
+			AND si.is_return = 0
+			AND si.company = %s
+			AND IFNULL(sii.sales_order, '') != ''
+			AND IFNULL(sii.delivery_note, '') = ''
+			AND NOT EXISTS (
+				SELECT 1
+				FROM `tabSales Invoice Item` linked
+				INNER JOIN `tabSales Invoice` linked_si
+					ON linked_si.name = linked.parent
+					AND linked_si.docstatus = 1
+					AND linked_si.is_return = 0
+				WHERE linked.delivery_note = dn.name
+			)
+			{customer_si}
+			{date_filter}
+	"""
+
 	arm1_values = [company]
 	if customer:
 		arm1_values.append(customer)
@@ -280,15 +329,23 @@ def _linked_pairs(*, company: str, customer: str | None, range_from, range_to):
 	if date_filter:
 		arm2_values.extend(_duplicate_range_values(range_from, range_to))
 
+	arm3_values = [company]
+	if customer:
+		arm3_values.append(customer)
+	if date_filter:
+		arm3_values.extend(_duplicate_range_values(range_from, range_to))
+
 	query = f"""
 		SELECT * FROM (
 			{from_si}
 			UNION
 			{from_dn}
+			UNION
+			{from_so}
 		) paired
 		ORDER BY si_posting_date, sales_invoice, delivery_note
 	"""
-	return frappe.db.sql(query, arm1_values + arm2_values, as_dict=True)
+	return frappe.db.sql(query, arm1_values + arm2_values + arm3_values, as_dict=True)
 
 
 def _duplicate_range_values(range_from, range_to) -> list:
@@ -334,6 +391,21 @@ def _invoices_without_delivery_note(*, company: str, customer: str | None, range
 				INNER JOIN `tabDelivery Note` dn ON dn.name = dni.parent AND dn.docstatus = 1
 				WHERE dni.against_sales_invoice = si.name
 			)
+			AND NOT EXISTS (
+				SELECT 1
+				FROM `tabSales Invoice Item` sii
+				INNER JOIN `tabDelivery Note Item` dni
+					ON dni.against_sales_order = sii.sales_order
+					AND IFNULL(dni.against_sales_order, '') != ''
+				INNER JOIN `tabDelivery Note` dn
+					ON dn.name = dni.parent
+					AND dn.docstatus = 1
+					AND dn.is_return = 0
+					AND dn.company = si.company
+				WHERE sii.parent = si.name
+					AND IFNULL(sii.sales_order, '') != ''
+					AND IFNULL(sii.delivery_note, '') = ''
+			)
 		ORDER BY si.posting_date, si.name
 		""",
 		values,
@@ -373,6 +445,22 @@ def _delivery_notes_without_invoice(*, company: str, customer: str | None, range
 				SELECT 1 FROM `tabSales Invoice Item` sii
 				INNER JOIN `tabSales Invoice` si ON si.name = sii.parent AND si.docstatus = 1
 				WHERE sii.delivery_note = dn.name
+			)
+			AND NOT EXISTS (
+				SELECT 1
+				FROM `tabDelivery Note Item` dni
+				INNER JOIN `tabSales Invoice Item` sii
+					ON sii.sales_order = dni.against_sales_order
+					AND IFNULL(sii.sales_order, '') != ''
+					AND IFNULL(sii.delivery_note, '') = ''
+				INNER JOIN `tabSales Invoice` si
+					ON si.name = sii.parent
+					AND si.docstatus = 1
+					AND si.is_return = 0
+					AND si.company = dn.company
+				WHERE dni.parent = dn.name
+					AND IFNULL(dni.against_sales_order, '') != ''
+					AND IFNULL(dni.against_sales_invoice, '') = ''
 			)
 		ORDER BY dn.posting_date, dn.name
 		""",
